@@ -1,0 +1,78 @@
+name: SSM Deployment CD
+
+on:
+  workflow_call:
+    inputs:
+      deploy_sha:
+        description: Git commit whose image should be deployed
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: eu-north-1
+  ECR_REPOSITORY: session10-app
+
+jobs:
+  deploy:
+    name: Deploy to EC2 through SSM
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Send deployment command through SSM
+        env:
+          DEPLOY_SHA: ${{ inputs.deploy_sha }}
+          EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+        run: |
+          ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+          REGISTRY="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          IMAGE="${REGISTRY}/${ECR_REPOSITORY}:sha-${DEPLOY_SHA}"
+
+          jq -n \
+            --arg registry "$REGISTRY" \
+            --arg image "$IMAGE" \
+            '{
+              commands: [
+                "set -e",
+                ("aws ecr get-login-password --region eu-north-1 | docker login --username AWS --password-stdin " + $registry),
+                ("docker pull " + $image),
+                "docker rm --force session10-app || true",
+                ("docker run --detach --name session10-app --restart unless-stopped --publish 80:8000 " + $image),
+                "for attempt in $(seq 1 12); do curl --fail --silent http://localhost/health && exit 0; sleep 5; done",
+                "docker logs session10-app",
+                "exit 1"
+              ]
+            }' > ssm-parameters.json
+
+          COMMAND_ID="$(aws ssm send-command \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --document-name AWS-RunShellScript \
+            --parameters file://ssm-parameters.json \
+            --query Command.CommandId \
+            --output text)"
+
+          if aws ssm wait command-executed \
+            --command-id "$COMMAND_ID" \
+            --instance-id "$EC2_INSTANCE_ID"; then
+            aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$EC2_INSTANCE_ID" \
+              --query '{Status:Status,Output:StandardOutputContent}' \
+              --output json
+          else
+            aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$EC2_INSTANCE_ID" \
+              --query '{Status:Status,Output:StandardOutputContent,Error:StandardErrorContent}' \
+              --output json
+            exit 1
+          fi
